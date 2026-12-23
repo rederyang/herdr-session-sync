@@ -78,6 +78,43 @@ class TestSync(unittest.TestCase):
         self.assertEqual(fork["tokens"]["provider"], "gateway")
         self.assertEqual(other["tokens"], {})
 
+    def test_provider_first_word(self):
+        for sep in ("-", "_", ".", "/", ":", " ", "+", "——"):
+            with self.subTest(sep=sep):
+                raw = f"__Edge42{sep}second{sep}third"
+                tokens = session_sync.session(None, raw, None, None).tokens
+                self.assertEqual(tokens["provider"], raw)
+                self.assertEqual(tokens["provider_short"], "Edge42")
+        for value in (None, "", "   ", "----"):
+            with self.subTest(value=value):
+                self.assertIsNone(session_sync.session(None, value, None, None).tokens["provider_short"])
+
+    def test_provider_column_limit_includes_ellipsis(self):
+        for value, expected in (
+            ("Ab12", "Ab12"), ("abcdefgh-next", "abcdefgh"),
+            ("abcdefghi", "abcdefg…"), ("e\u0301quipe.dev", "équipe"),
+            ("一二三四_team", "一二三四"), ("一二三四五", "一二三…"),
+            ("abcdefg世界", "abcdefg…"), ("abcde界go", "abcde界…"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(session_sync.provider_short(value), expected)
+
+    def test_upgrade_existing_tokens_and_switch_provider(self):
+        self.db.execute("UPDATE threads SET model_provider='api-1.region' WHERE id='one'")
+        self.db.commit()
+        self.pane["tokens"].update(session_name="shared name", provider="api-1.region",
+                                   model="model-a", effort="high")
+        self.assertEqual(self.sync.tick()["published"], 1)
+        self.assertEqual(self.pane["tokens"]["provider_short"], "api")
+        self.assertEqual(self.pane["tokens"]["provider"], "api-1.region")
+        self.assertEqual(self.sync.tick()["published"], 0)
+        self.db.execute("UPDATE threads SET model_provider='api-2.region' WHERE id='one'")
+        self.db.commit()
+        self.assertEqual(self.sync.tick()["published"], 1)
+        self.assertEqual(self.pane["tokens"]["provider"], "api-2.region")
+        self.assertEqual(self.pane["tokens"]["provider_short"], "api")
+        self.assertEqual(self.herdr.labels["w1:t0"], "shared name")
+
     def test_same_name_on_two_tabs_no_suffix(self):
         self.herdr.add("two")
         self.herdr.add("other", "claude")
@@ -165,7 +202,7 @@ class TestSync(unittest.TestCase):
         self.db.commit()
         self.sync.tick()
         self.assertEqual(self.pane["tokens"], dict(session_name="新名称", provider="cloud",
-                                                  model="model-c", effort="low"))
+                                                  provider_short="cloud", model="model-c", effort="low"))
 
     def test_unbound_and_reused_pane(self):
         self.sync.tick()
@@ -184,7 +221,8 @@ class TestSync(unittest.TestCase):
         self.db.execute("UPDATE threads SET name=NULL, reasoning_effort=NULL WHERE id='one'")
         self.db.commit()
         self.sync.tick()
-        self.assertEqual(self.pane["tokens"], {"provider": "cloud", "model": "model-a"})
+        self.assertEqual(self.pane["tokens"], {"provider": "cloud", "provider_short": "cloud",
+                                               "model": "model-a"})
         self.pane["agent_session"]["value"] = "unknown"
         self.assertEqual(self.sync.tick()["missing"], 1)
         self.assertFalse(self.pane["tokens"])
@@ -238,14 +276,17 @@ class TestInstall(unittest.TestCase):
         ui = tomllib.loads(new)["ui"]
         self.assertEqual(ui["sidebar"]["agents"]["rows_by_agent"]["codex"], [
             ["state_icon", "workspace", "$session_name"],
-            ["agent", "$provider"],
+            ["agent", "$provider_short"],
         ])
         self.assertEqual(ui["agent_panel_sort"], "spaces")
         self.assertEqual(tomllib.loads(new)["theme"]["name"], "test")
 
     def test_three_row_upgrade_and_removal(self):
         new = install.configure(self.original)
-        old_two = new.replace("herdr-session-sync", "herdr-codex-sidebar")
+        previous = new.replace("$provider_short", "$provider")
+        self.assertEqual(install.configure(previous), new)
+        self.assertEqual(install.configure(previous, remove=True), self.original)
+        old_two = previous.replace("herdr-session-sync", "herdr-codex-sidebar")
         self.assertEqual(install.configure(old_two), new)
         self.assertEqual(install.configure(old_two, remove=True), self.original)
         old = old_two.replace('  ["agent", "$provider"],\n',
@@ -271,7 +312,8 @@ class TestInstall(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             config = root / "config.toml"
-            original = install.configure(self.original).replace("herdr-session-sync", "herdr-codex-sidebar")
+            original = install.configure(self.original).replace("$provider_short", "$provider")
+            original = original.replace("herdr-session-sync", "herdr-codex-sidebar")
             config.write_text(original)
             with patch.object(install, "HOME", root):
                 old = install.service("herdr-codex-sidebar", "sidebar.py")

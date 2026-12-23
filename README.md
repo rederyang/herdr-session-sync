@@ -4,7 +4,7 @@ Keep Herdr's tab titles and expanded Agents sidebar in step with named Codex ses
 
 ## What you see
 
-Two sessions can have the same name even when their providers differ. The tabs keep that name exactly. The sidebar shows the provider on its second line.
+Two sessions can have the same name even when their providers differ. The tabs keep that name exactly. The sidebar shows a short provider label on its second line.
 
 ```text
 Tabs       parser tests     parser tests
@@ -41,11 +41,15 @@ The installer preserves explicit sidebar widths. With a standard `[ui]` section 
 [ui.sidebar.agents.rows_by_agent]
 codex = [
   ["state_icon", "workspace", "$session_name"],
-  ["agent", "$provider"],
+  ["agent", "$provider_short"],
 ]
 ```
 
-The first line uses the Herdr workspace label. The second uses the Herdr agent display name and the Codex provider ID. Model and effort remain available as local metadata.
+The first line uses the Herdr workspace label and session name. The second uses the Herdr agent display name and `$provider_short`. This label comes from the first run of Unicode letters and digits in the provider ID. Punctuation, underscores and whitespace separate words. New providers work automatically.
+
+The label fits within eight terminal columns, including `…` when truncated. Wide characters count as two columns. For example, `edge42-us-east` becomes `edge42`, `gateway_dev` becomes `gateway` and `longprovider` becomes `longpro…`. Change `PROVIDER_COLUMNS` in `session_sync.py` and reinstall to adjust the limit.
+
+Providers with the same first word can share a label. The original `$provider` token, model and effort remain available as local metadata. The display label has no effect on session lookup or tab names.
 
 ## Check the service
 

@@ -8,6 +8,7 @@ import socket
 import sqlite3
 import sys
 import time
+import unicodedata
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import NamedTuple
 
 SOURCE = "local:herdr-session-sync"
 KEYS = ("session_name", "provider", "model", "effort")
+PROVIDER_COLUMNS = 8
 POLL_SECONDS = 2
 REFRESH_SECONDS = 40
 TTL_MS = 120_000
@@ -55,7 +57,7 @@ class Herdr:
         self.request("tab.rename", tab_id=tab_id, label=title)
 
     def publish(self, pane_id, tokens):
-        # Only change our four display tokens. Never claim agent lifecycle authority.
+        # Only change our display tokens. Never claim agent lifecycle authority.
         self.request("pane.report_metadata", pane_id=pane_id, source=SOURCE,
                      tokens=tokens, ttl_ms=TTL_MS)
 
@@ -78,6 +80,26 @@ def clean(value):
     return " ".join("".join(c if c.isprintable() else " " for c in value).split())[:80].strip() or None
 
 
+def provider_short(value):
+    """Use the first alphanumeric word and fit the ellipsis inside the column limit."""
+    word = []
+    columns = 0
+    for char in unicodedata.normalize("NFC", value or ""):
+        if char.isalnum():
+            width = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+            if columns + width > PROVIDER_COLUMNS:
+                if columns == PROVIDER_COLUMNS:
+                    word.pop()  # Make room for the ellipsis, keeping marks with their letter.
+                return "".join(word) + "…"
+            word.append(char)
+            columns += width
+        elif word:
+            if not unicodedata.category(char).startswith("M"):
+                break
+            word[-1] += char
+    return "".join(word) or None
+
+
 class Session(NamedTuple):
     name: str | None
     tokens: dict
@@ -86,7 +108,9 @@ class Session(NamedTuple):
 def session(name, provider, model, effort):
     # Tab labels have no sidebar token length limit. Preserve spacing and Unicode.
     title = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", name or "").strip()
-    return Session(title or None, dict(zip(KEYS, map(clean, (name, provider, model, effort)))))
+    tokens = dict(zip(KEYS, map(clean, (name, provider, model, effort))))
+    tokens["provider_short"] = provider_short(tokens["provider"])
+    return Session(title or None, tokens)
 
 
 def read_threads(home, ids):

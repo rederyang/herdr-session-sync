@@ -45,7 +45,7 @@ ROWS = """
 [ui.sidebar.agents.rows_by_agent]
 codex = [
   ["state_icon", "workspace", "$session_name"],
-  ["agent", "$provider"],
+  ["agent", "$provider_short"],
 ]
 # <<< herdr-session-sync rows
 """
@@ -58,10 +58,11 @@ sidebar_max_width = 41
 
 def configure(text, remove=False):
     """Migrate exact managed snippets only. Reject edited sections instead of overwriting them."""
-    old_rows = ROWS.replace("herdr-session-sync", "herdr-codex-sidebar")
+    previous_rows = ROWS.replace("$provider_short", "$provider")
+    old_rows = previous_rows.replace("herdr-session-sync", "herdr-codex-sidebar")
     three_rows = old_rows.replace("\n]\n", '\n  ["$model", "$effort"],\n]\n')
     old_width = WIDTH.replace("herdr-session-sync", "herdr-codex-sidebar")
-    for snippets in ((ROWS, old_rows, three_rows), (WIDTH, old_width)):
+    for snippets in ((ROWS, previous_rows, old_rows, three_rows), (WIDTH, old_width)):
         for snippet in snippets:
             if snippet in text:
                 text = text.replace(snippet, "", 1)
