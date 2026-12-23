@@ -1,6 +1,7 @@
-"""Install or remove the per-user macOS Herdr sidebar service."""
+"""Install Herdr Session Sync or migrate the earlier Codex sidebar LaunchAgent."""
 
 import argparse
+import json
 import os
 import plistlib
 import re
@@ -11,51 +12,72 @@ import tempfile
 import time
 import tomllib
 from pathlib import Path
+from typing import NamedTuple
 
-LABEL = "local.herdr-codex-sidebar"
+HOME = Path.home()
 DOMAIN = f"gui/{os.getuid()}"
-JOB = f"{DOMAIN}/{LABEL}"
-PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
-SOURCE = Path(__file__).resolve().with_name("sidebar.py")
-PROGRAM = Path.home() / ".local/share/herdr-codex-sidebar/sidebar.py"
-CONFIG = Path.home() / ".config/herdr/config.toml"
+SOURCE = Path(__file__).resolve().with_name("session_sync.py")
+CONFIG = HOME / ".config/herdr/config.toml"
+BACKUPS = HOME / ".local/state/herdr-session-sync/backups"
 LAUNCHCTL = "/bin/launchctl"
+
+
+class Service(NamedTuple):
+    label: str
+    plist: Path
+    program: Path
+
+    @property
+    def job(self):
+        return f"{DOMAIN}/{self.label}"
+
+
+def service(project, script):
+    label = f"local.{project}"
+    return Service(label, HOME / "Library/LaunchAgents" / f"{label}.plist",
+                   HOME / ".local/share" / project / script)
+
+
+CURRENT = service("herdr-session-sync", "session_sync.py")
+LEGACY = service("herdr-codex-sidebar", "sidebar.py")
 ROWS = """
-# >>> herdr-codex-sidebar rows
+# >>> herdr-session-sync rows
 [ui.sidebar.agents.rows_by_agent]
 codex = [
   ["state_icon", "workspace", "$session_name"],
   ["agent", "$provider"],
 ]
-# <<< herdr-codex-sidebar rows
+# <<< herdr-session-sync rows
 """
-# Accept the exact three-row layout from earlier installations on update or removal.
-LEGACY_ROWS = ROWS.replace("\n]\n", '\n  ["$model", "$effort"],\n]\n')
-WIDTH = """# >>> herdr-codex-sidebar width
+WIDTH = """# >>> herdr-session-sync width
 sidebar_width = 41
 sidebar_max_width = 41
-# <<< herdr-codex-sidebar width
+# <<< herdr-session-sync width
 """
 
 
 def configure(text, remove=False):
-    """Manage only our own snippets. Keep unrelated TOML and comments verbatim."""
-    rows = LEGACY_ROWS if LEGACY_ROWS in text else ROWS
-    base = text.replace(rows, "", 1).replace(WIDTH, "", 1)
-    if re.search(r"^# (?:>>>|<<<) herdr-codex-sidebar ", base, re.M):
+    """Migrate exact managed snippets only. Reject edited sections instead of overwriting them."""
+    old_rows = ROWS.replace("herdr-session-sync", "herdr-codex-sidebar")
+    three_rows = old_rows.replace("\n]\n", '\n  ["$model", "$effort"],\n]\n')
+    old_width = WIDTH.replace("herdr-session-sync", "herdr-codex-sidebar")
+    for snippets in ((ROWS, old_rows, three_rows), (WIDTH, old_width)):
+        for snippet in snippets:
+            if snippet in text:
+                text = text.replace(snippet, "", 1)
+                break
+    if re.search(r"^# (?:>>>|<<<) herdr-(?:codex-sidebar|session-sync) ", text, re.M):
         raise ValueError("Managed configuration changed. Preserve local edits before continuing.")
     if remove:
-        return base
-    ui = tomllib.loads(base).get("ui", {})
-    overrides = ui.get("sidebar", {}).get("agents", {})
-    if "rows_by_agent" in overrides:
-        raise ValueError("Existing rows_by_agent settings detected. Merge the Codex rows manually.")
-    # Keep manual width settings. Otherwise allow a 36-column label plus gutter and scrollbar.
+        return text
+    ui = tomllib.loads(text).get("ui", {})
+    if "rows_by_agent" in ui.get("sidebar", {}).get("agents", {}):
+        raise ValueError("Existing rows_by_agent settings detected. Preserve local overrides first.")
     if not any(key in ui for key in ("sidebar_width", "sidebar_min_width", "sidebar_max_width")):
-        section = re.search(r"(?m)^[ \t]*\[ui\][ \t]*(?:#[^\n]*)?\n", base)
+        section = re.search(r"(?m)^[ \t]*\[ui\][ \t]*(?:#[^\n]*)?\n", text)
         if section:
-            base = base[:section.end()] + WIDTH + base[section.end():]
-    return base + ROWS
+            text = text[:section.end()] + WIDTH + text[section.end():]
+    return text + ROWS
 
 
 def atomic(path, data, mode=0o600):
@@ -81,8 +103,8 @@ def validate(herdr, config):
 
 def launch_config():
     return plistlib.dumps({
-        "Label": LABEL,
-        "ProgramArguments": [sys.executable, "-I", "-B", str(PROGRAM), "--watch"],
+        "Label": CURRENT.label,
+        "ProgramArguments": [sys.executable, "-I", "-B", str(CURRENT.program), "--watch"],
         "RunAtLoad": True,
         "KeepAlive": True,
         "ProcessType": "Background",
@@ -90,19 +112,25 @@ def launch_config():
     })
 
 
-def loaded():
-    return subprocess.run([LAUNCHCTL, "print", JOB], stdout=subprocess.DEVNULL,
+def loaded(svc):
+    return subprocess.run([LAUNCHCTL, "print", svc.job], stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, timeout=10).returncode == 0
 
 
-def stop():
-    if loaded():
-        run(LAUNCHCTL, "bootout", JOB)
+def stop(svc):
+    if loaded(svc):
+        run(LAUNCHCTL, "bootout", svc.job)
         for _ in range(50):
-            if not loaded():
+            if not loaded(svc):
                 return
             time.sleep(0.1)
-        raise RuntimeError("The previous LaunchAgent is still stopping")
+        raise RuntimeError(f"Timed out stopping {svc.label}")
+
+
+def start(svc):
+    run(LAUNCHCTL, "bootstrap", DOMAIN, svc.plist)
+    if not loaded(svc):
+        raise RuntimeError(f"Failed to load {svc.label}")
 
 
 def reload_if_running(herdr):
@@ -110,70 +138,93 @@ def reload_if_running(herdr):
         run(herdr, "server", "reload-config")
 
 
+def backup(previous, preview):
+    BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(dir=BACKUPS, prefix=time.strftime("%Y%m%d-%H%M%S-")))
+    for path, data in previous.items():
+        if data is not None:
+            (folder / path.name).write_bytes(data)
+    if preview and CONFIG.with_name("herdr.sock").is_socket():
+        env = dict(os.environ, HERDR_SOCKET_PATH=str(CONFIG.with_name("herdr.sock")),
+                   CODEX_HOME=str(HOME / ".codex"))
+        result = run(sys.executable, "-I", "-B", SOURCE, "--preview", env=env, capture_output=True)
+        changes = json.loads(result.stdout)["changes"]
+        (folder / "tab-changes.json").write_text(json.dumps(changes, indent=2, ensure_ascii=False) + "\n")
+        print(f"Pending tab titles: {len(changes)}")
+    print(f"Backup: {folder}")
+
+
 def apply(remove=False):
     herdr = shutil.which("herdr")
     if not herdr:
         raise RuntimeError("Herdr is not on PATH")
-    for path in (CONFIG, PLIST, PROGRAM):
+    services = (LEGACY, CURRENT)
+    files = (CONFIG, *(p for svc in services for p in (svc.plist, svc.program)))
+    previous = {}
+    for path in files:
         if path.is_symlink():
             raise ValueError(f"Refusing to replace symlink {path}")
-    previous = {path: path.read_bytes() if path.exists() else None for path in (CONFIG, PLIST, PROGRAM)}
-    active = loaded()
-    if previous[PLIST] is not None:
-        plist = plistlib.loads(previous[PLIST])
-        if plist.get("Label") != LABEL or str(PROGRAM) not in plist.get("ProgramArguments", []):
-            raise ValueError("Unrecognized LaunchAgent. No changes made.")
-    elif active or previous[PROGRAM] is not None:
-        raise ValueError("Unrecognized service or program. No changes made.")
+        previous[path] = path.read_bytes() if path.exists() else None
+    active = [svc for svc in services if loaded(svc)]
+    for svc in services:
+        if previous[svc.plist] is not None:
+            plist = plistlib.loads(previous[svc.plist])
+            if plist.get("Label") != svc.label or str(svc.program) not in plist.get("ProgramArguments", []):
+                raise ValueError(f"Unrecognized LaunchAgent {svc.label}. No changes made.")
+        elif svc in active or previous[svc.program] is not None:
+            raise ValueError(f"Unrecognized service or program for {svc.label}. No changes made.")
 
     original = previous[CONFIG] or b""
     new = configure(original.decode(), remove=remove).encode()
-    if remove and previous[PLIST] is None and new == original:
+    if remove and all(previous[s.plist] is None for s in services) and new == original:
         print("Already uninstalled.")
         return
     validate(herdr, new)
     program = SOURCE.read_bytes()
     compile(program, str(SOURCE), "exec")
     config_mode = CONFIG.stat().st_mode & 0o777 if CONFIG.exists() else 0o600
-    if original != new and previous[CONFIG] is not None:
-        backup = CONFIG.with_name("config.toml.before-codex-sidebar-" + time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}")
-        with backup.open("xb") as file:
-            file.write(original)
-        print(f"Backup: {backup}")
-    if (CONFIG.read_bytes() if CONFIG.exists() else None) != previous[CONFIG]:
-        raise RuntimeError("Herdr configuration changed during validation")
+    backup(previous, preview=not remove)
+    for path, data in previous.items():
+        if (path.read_bytes() if path.exists() else None) != data:
+            raise RuntimeError(f"{path} changed during validation")
     try:
-        stop()
+        for svc in active:
+            stop(svc)
         if original != new:
             atomic(CONFIG, new, config_mode)
-        if remove:
-            PLIST.unlink(missing_ok=True)
-            PROGRAM.unlink(missing_ok=True)
-        else:
-            atomic(PROGRAM, program)
-            atomic(PLIST, launch_config())
-            run("/usr/bin/plutil", "-lint", PLIST)
-            run(LAUNCHCTL, "bootstrap", DOMAIN, PLIST)
-            if not loaded():
-                raise RuntimeError("LaunchAgent did not load")
+        for svc in services:
+            if remove or svc == LEGACY:
+                svc.plist.unlink(missing_ok=True)
+                svc.program.unlink(missing_ok=True)
+        if not remove:
+            atomic(CURRENT.program, program)
+            atomic(CURRENT.plist, launch_config())
+            run("/usr/bin/plutil", "-lint", CURRENT.plist)
         reload_if_running(herdr)
+        if not remove:
+            start(CURRENT)
     except BaseException:
-        stop()
+        if loaded(CURRENT):
+            stop(CURRENT)
         for path, data in previous.items():
             if data is None:
                 path.unlink(missing_ok=True)
             else:
                 atomic(path, data, config_mode if path == CONFIG else 0o600)
-        if active:
-            run(LAUNCHCTL, "bootstrap", DOMAIN, PLIST)
+        for svc in active:
+            if not loaded(svc):
+                start(svc)
         reload_if_running(herdr)
         raise
+
+    for svc in services:
+        directory = svc.program.parent
+        if directory.is_dir() and not any(directory.iterdir()):
+            directory.rmdir()
     if remove:
-        if PROGRAM.parent.is_dir() and not any(PROGRAM.parent.iterdir()):
-            PROGRAM.parent.rmdir()
-        print("Removed service and sidebar overrides. Backups retained.")
+        print("Removed service and sidebar overrides. Saved tab labels and backups retained.")
     else:
-        print(f"Loaded {JOB}")
+        print(f"Loaded {CURRENT.job}")
 
 
 if __name__ == "__main__":

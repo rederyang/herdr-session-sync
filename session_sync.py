@@ -1,4 +1,4 @@
-"""Synchronize Herdr's local Codex panes with their saved thread metadata."""
+"""Follow Codex session names in Herdr tabs and publish sidebar metadata."""
 
 import argparse
 import json
@@ -8,10 +8,12 @@ import socket
 import sqlite3
 import sys
 import time
+from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
+from typing import NamedTuple
 
-SOURCE = "local:herdr-codex-sidebar"
+SOURCE = "local:herdr-session-sync"
 KEYS = ("session_name", "provider", "model", "effort")
 POLL_SECONDS = 2
 REFRESH_SECONDS = 40
@@ -42,11 +44,15 @@ class Herdr:
             raise Unavailable(f"Herdr rejected {method}")
         return reply["result"]
 
-    def panes(self):
-        panes = self.request("pane.list").get("panes")
-        if not isinstance(panes, list):
-            raise Unavailable("Missing Herdr pane list")
-        return panes
+    def snapshot(self):
+        # Read labels and pane-to-tab bindings at the same point in time.
+        snap = self.request("session.snapshot").get("snapshot") or {}
+        if not all(isinstance(snap.get(k), list) for k in ("panes", "tabs")):
+            raise Unavailable("Incomplete Herdr session snapshot")
+        return snap
+
+    def rename(self, tab_id, title):
+        self.request("tab.rename", tab_id=tab_id, label=title)
 
     def publish(self, pane_id, tokens):
         # Only change our four display tokens. Never claim agent lifecycle authority.
@@ -72,6 +78,17 @@ def clean(value):
     return " ".join("".join(c if c.isprintable() else " " for c in value).split())[:80].strip() or None
 
 
+class Session(NamedTuple):
+    name: str | None
+    tokens: dict
+
+
+def session(name, provider, model, effort):
+    # Tab labels have no sidebar token length limit. Preserve spacing and Unicode.
+    title = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", name or "").strip()
+    return Session(title or None, dict(zip(KEYS, map(clean, (name, provider, model, effort)))))
+
+
 def read_threads(home, ids):
     if not ids:
         return {}
@@ -81,8 +98,7 @@ def read_threads(home, ids):
     uri = index_path(home).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
         db.execute("PRAGMA query_only = ON")
-        return {sid: dict(zip(KEYS, map(clean, fields)))
-                for sid, *fields in db.execute(sql, tuple(ids))}
+        return {sid: session(*fields) for sid, *fields in db.execute(sql, tuple(ids))}
 
 
 def thread_id(pane):
@@ -93,20 +109,62 @@ def thread_id(pane):
     return None
 
 
+def tab_owners(snapshot):
+    """Map Codex tabs to one unambiguous session ID or None. Ignore plain shells."""
+    owners = defaultdict(set)
+    codex_tabs = set()
+    for pane in snapshot["panes"]:
+        tab = pane.get("tab_id")
+        if not tab or not pane.get("agent"):
+            continue
+        if pane["agent"] == "codex":
+            codex_tabs.add(tab)
+        # Other agents and unbound Codex panes both contribute a None veto.
+        owners[tab].add(thread_id(pane))
+    return {tab: next(iter(owners[tab])) if len(owners[tab]) == 1 else None
+            for tab in codex_tabs}
+
+
+def tab_plan(snapshot, threads):
+    owners = tab_owners(snapshot)
+    changes = []
+    matched = skipped = 0
+    for tab in snapshot["tabs"]:
+        key = tab["tab_id"]
+        if key not in owners:
+            continue
+        sid = owners[key]
+        thread = threads.get(sid)
+        if not thread or not thread.name:
+            skipped += 1
+        elif tab["label"] == thread.name:
+            matched += 1
+        else:
+            changes.append(dict(tab=key, session=sid, before=tab["label"], after=thread.name))
+    return changes, matched, skipped
+
+
 class Sync:
     def __init__(self, herdr, home):
         self.herdr = herdr
         self.home = home
         self.sent = {}
 
-    def tick(self, *, check=False):
-        rows = self.herdr.panes()
+    def tick(self, *, check=False, preview=False):
+        check = check or preview
+        snapshot = self.herdr.snapshot()
+        rows = snapshot["panes"]
         bindings = {p["pane_id"]: thread_id(p) for p in rows if p.get("agent") == "codex"}
         ids = {sid for sid in bindings.values() if sid}
         threads = read_threads(self.home, ids)
+        changes, aligned, skipped = tab_plan(snapshot, threads)
         now = time.monotonic()
         counts = dict(codex=len(bindings), waiting=0, missing=0, matched=0,
-                      complete=0, in_sync=0, published=0, conflicts=0)
+                      complete=0, in_sync=0, published=0, conflicts=0,
+                      tabs_in_sync=aligned, tabs_skipped=skipped,
+                      tabs_pending=len(changes), renamed=0)
+        if preview:
+            counts["changes"] = changes
         live = {p["pane_id"] for p in rows}
         self.sent = {k: v for k, v in self.sent.items() if k in live}
         for pane in rows:
@@ -114,7 +172,8 @@ class Sync:
             sid = bindings.get(pid)
             last = self.sent.get(pid)
             current = pane.get("tokens") or {}
-            desired = threads.get(sid)
+            thread = threads.get(sid)
+            desired = thread.tokens if thread else None
             if desired is None:
                 if pid in bindings:
                     counts["missing" if sid else "waiting"] += 1
@@ -140,7 +199,25 @@ class Sync:
                 continue
             self.herdr.publish(pid, desired)
             self.sent[pid] = (sid, desired, now)
+            counts["in_sync"] += int(not equal)
             counts["published"] += 1
+        if changes and not check:
+            # A pane could have moved, closed or switched sessions during the DB read.
+            fresh = self.herdr.snapshot()
+            owners = tab_owners(fresh)
+            labels = {t["tab_id"]: t["label"] for t in fresh["tabs"]}
+            for change in changes:
+                tab = change["tab"]
+                if owners.get(tab) != change["session"] or labels.get(tab) != change["before"]:
+                    continue
+                try:
+                    self.herdr.rename(tab, change["after"])
+                except Unavailable:
+                    # One tab closing must not block updates to its neighbours.
+                    continue
+                counts["renamed"] += 1
+                counts["tabs_in_sync"] += 1
+                counts["tabs_pending"] -= 1
         return counts
 
 
@@ -149,6 +226,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--watch", action="store_true", help="Watch for changes until stopped")
     mode.add_argument("--check", action="store_true", help="Compare saved and displayed values without writing")
+    mode.add_argument("--preview", action="store_true", help="List proposed tab renames without writing")
     mode.add_argument("--once", action="store_true", help="Publish one update")
     args = parser.parse_args()
     home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex").expanduser()
@@ -156,7 +234,7 @@ def main():
     sync = Sync(Herdr(path), home)
     while True:
         try:
-            status = sync.tick(check=args.check)
+            status = sync.tick(check=args.check, preview=args.preview)
         except (OSError, sqlite3.Error, ValueError, Unavailable) as exc:
             if not args.watch:
                 print(f"Cannot sync local metadata: {exc}", file=sys.stderr)
@@ -165,8 +243,11 @@ def main():
             time.sleep(5)
             continue
         if not args.watch:
-            print(json.dumps(status))
-            return int(status["conflicts"] > 0 or (args.check and status["in_sync"] != status["matched"]))
+            print(json.dumps(status, ensure_ascii=False))
+            if args.preview:
+                return 0
+            return int(bool(status["conflicts"] or status["tabs_pending"]
+                            or status["in_sync"] != status["matched"]))
         time.sleep(POLL_SECONDS)
 
 

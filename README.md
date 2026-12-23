@@ -1,27 +1,41 @@
-# herdr-codex-sidebar
+# Herdr Session Sync
 
-Show the Codex session name and provider in two rows in Herdr's expanded Agents sidebar on macOS. Runs independently of the Codex launcher and uses Herdr's existing Codex session integration.
+Keep Herdr's tab titles and expanded Agents sidebar in step with named Codex sessions. This macOS utility follows the session ID that Herdr reports and reads the matching thread in Codex's local index. It works with the standard Codex CLI and with profile launchers.
+
+## What you see
+
+Two sessions can have the same name even when their providers differ. The tabs keep that name exactly. The sidebar shows the provider on its second line.
 
 ```text
-● rec · example-session
-  codex · openai
+Tabs       parser tests     parser tests
+
+Agents   ● project · parser tests
+           codex · openai
+         ● project · parser tests
+           codex · gateway
 ```
 
-The first row uses the Herdr workspace label. The second retains Herdr's agent display name, including any manual rename. The provider is the actual provider ID. Several profiles may share it.
+- When you use `/rename` or switch to a different named session, the tab follows the name after Codex saves the change and Herdr reports the session ID. The sync interval is two seconds.
+- A manual tab label is replaced by the saved session name on the next sync. Duplicate names stay identical, including across providers. Rename the Codex session to make a lasting change.
+- A tab with several panes is eligible when all detected agents identify the same Codex session. Plain shells may share the tab. Ambiguous tabs, unnamed sessions and tabs without a registered ID keep their existing labels.
+- Tab labels preserve Unicode and spacing. Control characters and line breaks are converted to spaces. Sidebar tokens have Herdr's 80-character limit. No prompt text is used as a title.
+- Tabs keep their last saved label when a session ends or sync stops. Session names may be visible in Herdr's tab bar, saved layout and any window title configured to include the tab label.
 
-## Setup
+## Install or upgrade
 
-Requires Herdr (tested with 0.9.5), its Codex integration, Codex's local thread index (tested with CLI 0.178.0), and Python 3.11+ with SQLite. No third-party Python packages are required.
+Requires macOS, Python 3.11+ with SQLite, Herdr and its Codex integration. Tested with Herdr 0.9.5 and Codex CLI 0.178.0. No third-party Python packages are needed.
 
-From this directory, run the installer to install or update.
+Run these commands from the checkout. Substitute your Python executable if needed.
 
 ```sh
+python3.13 -I -B session_sync.py --preview
 python3.13 -I -B install.py
+python3.13 -I -B session_sync.py --check
 ```
 
-The installer validates a temporary copy of the Herdr configuration, backs up the original beside it before changes, installs the script and loads a per-user LaunchAgent. It reloads a running local Herdr server. If an attached client still shows the previous layout, use Herdr's Reload Config action. The default shortcut is the Herdr prefix followed by Shift+R.
+Preview lists proposed label changes without writing anything. The installer targets the default local Herdr session and Codex home. It backs up managed files, checks the Herdr config and migrates an existing `herdr-codex-sidebar` LaunchAgent. Re-run the installer after a code update. If loading the new service fails, the installer restores the previous files and active job.
 
-The installer targets the default local Herdr session and Codex home. It preserves existing width settings. With a standard `[ui]` section and no explicit widths, it sets the default and maximum width to 41 columns to fit long labels. Width applies to the full sidebar. The row override applies only to Codex.
+The installer preserves explicit sidebar widths. With a standard `[ui]` section and no custom width settings, it uses 41 columns for the default and maximum. It preserves the following two-line layout for Codex.
 
 ```toml
 [ui.sidebar.agents.rows_by_agent]
@@ -31,28 +45,42 @@ codex = [
 ]
 ```
 
-## Verify
+The first line uses the Herdr workspace label. The second uses the Herdr agent display name and the Codex provider ID. Model and effort remain available as local metadata.
+
+## Check the service
 
 ```sh
-python3.13 -I -B sidebar.py --check
-launchctl print "gui/$(id -u)/local.herdr-codex-sidebar"
-python3.13 -I -B test_sidebar.py -v
+launchctl print "gui/$(id -u)/local.herdr-session-sync"
+python3.13 -I -B session_sync.py --check
+python3.13 -I -B test_session_sync.py -v
 ```
 
-`--check` reads the local API and reports counts. `waiting` is the number of Codex panes without a session ID. `missing` counts IDs absent from the index. `matched` counts existing thread rows, `complete` counts those with all four values and `in_sync` counts matches between saved and reported values. Missing fields are omitted. Other reporters using the same four names may cause conflicts.
+`--check` compares current labels and metadata with the saved sessions. It reports counts without printing names. It exits with 1 if changes or conflicts remain and 2 if the local data is unavailable.
 
-## Data and lifecycle
+| Counter | Meaning |
+| --- | --- |
+| `tabs_in_sync` | Eligible tab titles matching their session names |
+| `tabs_pending` | Eligible tabs awaiting a rename |
+| `tabs_skipped` | Codex tabs with missing or ambiguous session information |
+| `waiting` / `missing` | Codex panes lacking a session ID or a corresponding database row |
+| `matched` / `in_sync` | Codex panes found in the index and panes with matching metadata |
+| `conflicts` | Panes with conflicting metadata from another reporter |
 
-- Every two seconds the process reads Herdr's local Unix socket and looks up active Codex thread IDs in the highest numbered `~/.codex/state_N.sqlite` in read-only mode.
-- The SQLite query selects the ID, session name, provider, model and reasoning effort. The last two remain available as local metadata and are hidden in the two-row layout. The service never uses directory, title, prompt text or profile matching to guess a session. No external requests, terminal input or session modifications are needed.
-- Changes appear after Codex saves the metadata. Blank names stay blank. Reused panes are cleared when their binding disappears. Reports refresh every 40 seconds and expire after 120 seconds if the process stops.
-- Runtime files are `~/.local/share/herdr-codex-sidebar/sidebar.py` and `~/Library/LaunchAgents/local.herdr-codex-sidebar.plist`. Herdr configuration lives at `~/.config/herdr/config.toml`. The installer leaves backups named `config.toml.before-codex-sidebar-*`.
-- The standalone script also supports `--once` and `--watch`. Avoid running a second writer while the LaunchAgent is active. For isolated tests, set `HERDR_SOCKET_PATH` and `CODEX_HOME` when running the script directly.
+After a fresh fork the ID may appear only after the first turn. A blank or unknown name is left alone. If the sidebar still has its old layout, use Herdr's Reload Config action.
 
-## Remove
+## Local data and removal
+
+The service reads `session.snapshot` from the local Herdr Unix socket and opens the highest numbered `~/.codex/state_N.sqlite` in read-only mode. Only IDs, names, providers, model names and reasoning effort are queried. It calls `tab.rename` only for changed labels and `pane.report_metadata` for changed or expiring metadata. It never sends terminal input or model requests. Its lookup is independent of the profile wrapper.
+
+- Runtime copy lives at `~/.local/share/herdr-session-sync/session_sync.py`.
+- LaunchAgent lives at `~/Library/LaunchAgents/local.herdr-session-sync.plist`.
+- Managed sidebar sections live in `~/.config/herdr/config.toml`.
+- Local backups live under `~/.local/state/herdr-session-sync/backups/`. With Herdr running, the installer stores the planned changes, including previous labels and IDs, in `tab-changes.json`. Keep these files private.
+
+For isolated tests, point `HERDR_SOCKET_PATH` and `CODEX_HOME` at test data and run `session_sync.py --once` or `--watch`. Avoid simultaneous writers.
 
 ```sh
 python3.13 -I -B install.py --uninstall
 ```
 
-This unloads the LaunchAgent, removes its files and removes the managed blocks from Herdr's config. Backups, sessions and unrelated configuration remain in place. If a managed block was edited, review that edit before uninstalling.
+Uninstall removes the service and managed configuration sections. It leaves the last tab labels, backups and Codex history intact. Sidebar metadata expires within two minutes.
